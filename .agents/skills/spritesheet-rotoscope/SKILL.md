@@ -1,0 +1,144 @@
+---
+name: spritesheet-rotoscope
+description: >-
+  Creates consistent, anatomically accurate 2D/2.5D pixel or low-res spritesheets
+  from reference videos, GIFs, or multi-pose sheets using a gated rotoscoping
+  pipeline (MediaPipe body-part guides, cel-shaded AI paint-over on chroma green,
+  deterministic downscale, shared palette lock, and executable QA checks). Use
+  whenever the user wants to animate a game character cycle (walk, run, jump,
+  idle, crouch, aim, attack) for Godot or another 2D/2.5D engine without
+  hand-drawing anatomy.
+---
+
+# Spritesheet Rotoscope Pipeline
+
+Build consistent, flicker-free game spritesheets by splitting work cleanly between deterministic Python geometry and AI cel-shading:
+
+```text
+Reference (GIF / MP4 / static sheet)
+  -> Gate 0: Inspect input & pick keyframes
+  -> Gate 1 & 2: Align + MediaPipe heavy color-coded body-part grid (4x2 / 3x2 / 2x2)
+  -> Gate 3: AI cel-shaded paint-over on flat #00FF00 chroma green
+  -> Gate 4: Chroma-key + anti-bleed downscale + shared palette lock + horizontal strip + QA
+```
+
+**Core rule:** Never advance past a gate if its script exits non-zero or its visual preview fails inspection.
+
+## Running Scripts
+
+Scripts declare PEP 723 dependencies and run portably via `uv run` (or directly with a local `.venv` that has `pillow`, `numpy`, `opencv-python-headless`, `mediapipe`):
+
+- [inspect_input.py](./scripts/inspect_input.py)
+- [build_guide.py](./scripts/build_guide.py)
+- [finalize_sheet.py](./scripts/finalize_sheet.py)
+
+On first run, `build_guide.py` caches `pose_landmarker_heavy.task` in `~/.cache/spritesheet-rotoscope/` (or uses `./models/pose_landmarker_heavy.task` / `--model`).
+
+---
+
+## Anchor & Grid Cheat Sheet
+
+Choose the mode that fits the animation before running Gate 1:
+
+| Animation | Typical Grid | `--anchor` | Key Flags |
+|---|---|---|---|
+| **Walk** | `4x2` (8 frames) | `grounded` | `--target-h 256` (guide) / `114` (128px cell) |
+| **Run / Sprint** | `4x2` (8 frames) | `preserve_flight` | `--target-h 216` (guide) / `86` (leaning scale calibrated to upright walk) |
+| **Jump** | `4x2` (8 frames) | `physics_jump` | `--grounded-slots 1,7,8 --upright-slot 8` (engine physics owns vertical arc) |
+| **Idle** | `3x2` (6) or `2x2` (4) | `boot_locked` | Locks X & Y to planted boots so feet never slide while breathing |
+
+**Never feed an `8x1` ultra-wide strip to an image generator.** Always paint in a compact `4x2`, `3x2`, or `2x2` grid (~16:9 / 4:3 native aspect) and let `finalize_sheet.py` repack into a uniform horizontal strip (`hframes = N, vframes = 1`).
+
+---
+
+## Gate 0 — Input Inspection & Keyframe Selection
+
+Run:
+
+```bash
+uv run <skill-dir>/scripts/inspect_input.py --input <source> --out-dir <work-dir>
+```
+
+Inspect the printed JSON and the generated `gate0_contact_sheet.png` (or `gate0_poses_detected.png`):
+
+- **Pass criteria:** Clean side-profile silhouette, stable camera, recognizable cycle, `bg_hint` is `white` or `green` (if `complex`, warn the user before proceeding).
+- **Select keyframes:**
+  - Loop cycles (`walk`, `run`): pick 6–8 evenly spaced frames covering 1 complete left+right stride so the last frame flows back into frame 1.
+  - `idle`: read the `top_y` / `mid_x` wave from the JSON to isolate 1 full breathing period and pick 4 or 6 timestamps (`--times`).
+  - Static sheets (`jump`, `attack`): pick the exact 1-based pose indices (`--frames`), dropping redundant run-up poses.
+
+---
+
+## Gates 1 & 2 — Alignment & Body-Part Guide Grid
+
+Run:
+
+```bash
+uv run <skill-dir>/scripts/build_guide.py \
+  --input <source> \
+  --out-dir <work-dir> \
+  --cols 4 --rows 2 \
+  --frames 1,3,5,7,9,11,13,15 \
+  --anchor preserve_flight \
+  --target-h 216
+```
+
+*(For long videos, pass `--times 2.0,2.67,3.33,4.0,4.67,5.33` instead of `--frames`.)*
+
+**Automatic checks (must exit 0):**
+- Zero edge clipping across all cells.
+- MediaPipe heavy pose confidence `>= 0.50` on every frame.
+- Skeleton span coverage `>= 0.72` of silhouette (catches missed limbs during motion blur).
+
+**Visual gate (mandatory):** Open `guide_bodyparts_<C>x<R>.png` and verify:
+- Color-coded depth order is consistent: **Yellow** = head, **Cyan** = torso, **Bright Green** = near arm, **Dark Blue** = far arm, **Bright Red** = near leg, **Dark Purple** = far leg.
+- No swapped front/back limbs and no missing extremities. If a frame fails, adjust `--frames` or `--target-h` and rerun before touching image generation.
+
+---
+
+## Gate 3 — Cel-Shaded Paint-Over (Image Generation)
+
+Prepare a **single isolated character pose** on solid white background as the character reference (never pass an old multi-frame strip alongside the new guide grid).
+
+Read [prompt-templates.md](./references/prompt-templates.md) and invoke your client's image generation/editing tool (e.g., Antigravity `image-generator` / Nano Banana) with:
+1. The isolated single-pose character reference image.
+2. `guide_bodyparts_<C>x<R>.png`.
+
+**Critical prompt invariants:**
+- Request **flat hard-edged cel-shading** (NOT pixel art — Python handles pixel downscaling and palette locking deterministically).
+- Request a **flat solid `#00FF00` chroma-key green background** with zero grid lines, zero floor lines, zero cast shadows, and zero text (protects pale/white character details on outer edges).
+- Match the exact `<C>x<R>` grid layout and near/far limb contrast.
+
+**Visual gate (mandatory):** Inspect the generated image before finalizing. Verify character identity, pose fidelity, zero cell-edge clipping, and uniform `#00FF00` background. Regenerate if any cell is broken.
+
+---
+
+## Gate 4 — Finalization, Cross-Cycle Lock & Acceptance QA
+
+Run:
+
+```bash
+uv run <skill-dir>/scripts/finalize_sheet.py \
+  --input <work-dir>/generated_grid.jpg \
+  --out-dir <work-dir>/out \
+  --name <cycle-name> \
+  --cols 4 --rows 2 \
+  --cell-w 128 --cell-h 128 \
+  --target-h 114 \
+  --anchor grounded \
+  --max-colors 14 \
+  --fps 8
+```
+
+**Cross-animation consistency (for 2nd+ cycle of the same character):**
+- Pass `--palette-ref <first-cycle>_godot_strip.png` to lock onto the exact shared palette.
+- Pass `--compare <walk_strip.png> ...` to generate `compare.png` and verify head/body scale matches across animations (for leaning/crouched poses like `run`, calibrate `--target-h` against the upright `walk` strip until head sizes match in `compare.png`).
+
+**Automatic checks (must exit 0):**
+- Exact horizontal strip dimensions (`cell_w * N` × `cell_h`).
+- Zero edge clipping.
+- Binary alpha only (`{0, 255}`, zero blurry halo or chroma spill).
+- Palette count within limit (and matched to `--palette-ref` when provided).
+- Anchor-specific stability (`foot_drift <= 2px` for `grounded`/`boot_locked`, floor contact for `preserve_flight`/`physics_jump`).
+
+**Final visual approval:** Inspect `<name>_godot_strip.png`, `preview.gif`, `onion_skin.png`, and `compare.png` (if present). In Godot 4.x, drop `<name>_godot_strip.png` into `Sprite3D` / `AnimatedSprite3D` with `Hframes = N`, `Vframes = 1`, and Texture Filter = `Nearest`.
