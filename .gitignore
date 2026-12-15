@@ -2,4 +2,6 @@
 inputs
 models
 spike
+__pycache__/
+*.pyc
 

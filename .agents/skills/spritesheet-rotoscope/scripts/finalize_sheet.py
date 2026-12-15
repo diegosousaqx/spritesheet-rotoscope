@@ -86,6 +86,17 @@ def apply_palette(frames_rgba: list[np.ndarray], palette: np.ndarray) -> list[np
     return out
 
 
+def frame_color_drifts(frames_rgba: list[np.ndarray], palette: np.ndarray) -> list[float]:
+    # shortcut: catches frame-to-frame color flips (e.g. a limb changing shade mid-cycle), not a uniform color error present in every frame
+    hists = []
+    for f in frames_rgba:
+        pts = f[f[:, :, 3] == 255][:, :3].astype(np.float32)
+        idx = np.argmin(np.linalg.norm(pts[:, None, :] - palette[None, :, :], axis=2), axis=1)
+        hists.append(np.bincount(idx, minlength=len(palette)) / max(1, len(idx)))
+    med = np.median(hists, axis=0)
+    return [float(np.abs(h - med).sum()) for h in hists]
+
+
 def parse_csv_ints(val: str | None) -> list[int]:
     return [int(x.strip()) for x in val.split(",") if x.strip()] if val else []
 
@@ -196,6 +207,9 @@ def main() -> None:
 
     palette = load_palette(args.palette_ref) if args.palette_ref else build_palette(final_frames, args.max_colors)
     final_frames = apply_palette(final_frames, palette)
+    drifts = frame_color_drifts(final_frames, palette)
+    for m, d in zip(metrics, drifts):
+        m["color_drift"] = round(d, 3)
 
     strip = np.concatenate(final_frames, axis=1)
     strip_path = args.out_dir / f"{args.name}_godot_strip.png"
@@ -242,11 +256,15 @@ def main() -> None:
     hs = [m["h"] for m in metrics]
     h_var = (max(hs) - min(hs)) / float(np.median(hs))
 
+    max_drift = max(drifts)
+    drift_limit = 0.25 if args.anchor == "boot_locked" else 0.35
+
     checks = {
         "exact_strip_dimensions": strip.shape[:2] == (args.cell_h, args.cell_w * n_frames),
         "no_edge_clipping": not any(m["clipped"] for m in metrics),
         "binary_alpha_only": set(all_alpha.tolist()).issubset({0, 255}),
         "palette_within_limit": len(fg_colors) <= len(palette),
+        "color_consistency": max_drift <= drift_limit,
     }
     if args.anchor in {"grounded", "boot_locked"}:
         foot_drift = max(m["foot_y"] for m in metrics) - min(m["foot_y"] for m in metrics)
@@ -260,7 +278,7 @@ def main() -> None:
         checks["grounded_poses_aligned"] = (max(g_ys) - min(g_ys)) <= 2
 
     print("Gate 4 Frame Metrics:", metrics)
-    print(f"Summary: strip={strip.shape[1]}x{strip.shape[0]} (hframes={n_frames}), colors={len(fg_colors)}/{len(palette)}, height_var={h_var:.1%}")
+    print(f"Summary: strip={strip.shape[1]}x{strip.shape[0]} (hframes={n_frames}), colors={len(fg_colors)}/{len(palette)}, height_var={h_var:.1%}, color_drift_max={max_drift:.3f}/{drift_limit:.2f}")
     print("Gate 4 Checks:", checks)
     if not all(checks.values()):
         print("GATE 4 FAILED:", [k for k, v in checks.items() if not v])

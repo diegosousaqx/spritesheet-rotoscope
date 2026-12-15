@@ -15,10 +15,11 @@ description: >-
 Build consistent, flicker-free game spritesheets by splitting work cleanly between deterministic Python geometry and AI cel-shading:
 
 ```text
-Reference (GIF / MP4 / static sheet)
+Reference (GIF / MP4 / static sheet) + Character Input (image or description)
   -> Gate 0: Inspect input & pick keyframes
   -> Gate 1 & 2: Align + MediaPipe heavy color-coded body-part grid (4x2 / 3x2 / 2x2)
-  -> Gate 3: AI cel-shaded paint-over on flat #00FF00 chroma green
+  -> Gate 3A: Canonical character reference (isolated single side-profile pose on solid #FFFFFF white — saved & reused across all cycles)
+  -> Gate 3B: AI cel-shaded paint-over on flat #00FF00 chroma green
   -> Gate 4: Chroma-key + anti-bleed downscale + shared palette lock + horizontal strip + QA
 ```
 
@@ -96,20 +97,34 @@ uv run <skill-dir>/scripts/build_guide.py \
 
 ---
 
-## Gate 3 — Cel-Shaded Paint-Over (Image Generation)
+## Gate 3A — Canonical Character Reference (Shared Across Cycles)
 
-Prepare a **single isolated character pose** on solid white background as the character reference (never pass an old multi-frame strip alongside the new guide grid).
+Every character MUST have a single reusable **canonical reference image** saved at a shared path (e.g., `<character-dir>/character_ref.png`): **one isolated full-body standing pose on a flat solid `#FFFFFF` white background**, rendered in hard-edged cel-shading and facing the same side-profile direction as the Gate 2 guide (`--facing`).
 
-Read [prompt-templates.md](./references/prompt-templates.md) and invoke your client's image generation/editing tool (e.g., Antigravity `image-generator` / Nano Banana) with:
-1. The isolated single-pose character reference image.
-2. `guide_bodyparts_<C>x<R>.png`.
+1. **If `<character-dir>/character_ref.png` already exists** (2nd+ animation cycle of the same character, or the user already supplied an isolated single-pose side-profile image on flat `#FFFFFF` white): **reuse that exact file unchanged** as `<PATH_TO_CHAR_REF>` in Gate 3B so identity and proportions stay locked across cycles.
+2. **If it does NOT exist** (user gave a text description, a scene/colored background, a frontal/3/4 portrait, or a multi-pose sheet/strip): **generate or isolate it first** using the **Gate 3A Character Reference Template** in [prompt-templates.md](./references/prompt-templates.md), save it to `<character-dir>/character_ref.png`, and pass the visual gate below before running Gate 3B.
+
+**Never pass a multi-frame strip, a scene image, or a raw unnormalized input directly into Gate 3B.**
+
+**Visual gate (mandatory when newly generated):** Inspect `<character-dir>/character_ref.png` before moving to Gate 3B. Verify:
+- Single full-body neutral standing pose matching the guide's facing direction (`left`/`right`) with generous margin (zero clipping).
+- Exact character identity, proportions, and colors from the user's source (no invented accents or mismatched left/right limb colors).
+- Flat hard-edged cel-shading on a completely uniform `#FFFFFF` solid white background (zero ground shadow, zero floor line, zero text, zero extra turnaround views).
+
+---
+
+## Gate 3B — Cel-Shaded Paint-Over (Image Generation)
+
+Read the **Gate 3B Paint-Over Grid Template** in [prompt-templates.md](./references/prompt-templates.md) and invoke your client's image generation/editing tool (e.g., Antigravity `image-generator` / Nano Banana) with:
+1. The canonical single-pose white-background reference (`<character-dir>/character_ref.png` from Gate 3A).
+2. `guide_bodyparts_<C>x<R>.png` from Gate 2.
 
 **Critical prompt invariants:**
 - Request **flat hard-edged cel-shading** (NOT pixel art — Python handles pixel downscaling and palette locking deterministically).
 - Request a **flat solid `#00FF00` chroma-key green background** with zero grid lines, zero floor lines, zero cast shadows, and zero text (protects pale/white character details on outer edges).
-- Match the exact `<C>x<R>` grid layout and near/far limb contrast.
+- Match the exact `<C>x<R>` grid layout, treat guide colors as **pose-only markers**, and keep near/far limbs in the **exact same base color** as the character reference (separate overlaps only with crisp silhouette edges or subtle darker ambient shadow — never a lighter or differently tinted far limb).
 
-**Visual gate (mandatory):** Inspect the generated image before finalizing. Verify character identity, pose fidelity, zero cell-edge clipping, and uniform `#00FF00` background. Regenerate if any cell is broken.
+**Visual gate (mandatory):** Inspect the generated image before finalizing. Verify character identity, pose fidelity, consistent near/far limb colors matching `<character-dir>/character_ref.png` across every cell (no lighter/tinted far arm or leg, no frame-to-frame color flip, no guide-color bleed), zero cell-edge clipping, and uniform `#00FF00` background. Regenerate if any cell is broken.
 
 ---
 
@@ -131,7 +146,8 @@ uv run <skill-dir>/scripts/finalize_sheet.py \
 ```
 
 **Cross-animation consistency (for 2nd+ cycle of the same character):**
-- Pass `--palette-ref <first-cycle>_godot_strip.png` to lock onto the exact shared palette.
+- Reuse the exact same `<character-dir>/character_ref.png` from Gate 3A in Gate 3B (identity lock).
+- Pass `--palette-ref <first-cycle>_godot_strip.png` to lock onto the exact shared palette (color lock).
 - Pass `--compare <walk_strip.png> ...` to generate `compare.png` and verify head/body scale matches across animations (for leaning/crouched poses like `run`, calibrate `--target-h` against the upright `walk` strip until head sizes match in `compare.png`).
 
 **Automatic checks (must exit 0):**
@@ -139,6 +155,7 @@ uv run <skill-dir>/scripts/finalize_sheet.py \
 - Zero edge clipping.
 - Binary alpha only (`{0, 255}`, zero blurry halo or chroma spill).
 - Palette count within limit (and matched to `--palette-ref` when provided).
+- Inter-frame color consistency (`color_drift <= 0.25` for `boot_locked`, `<= 0.35` for dynamic anchors — catches limbs flipping shade mid-cycle).
 - Anchor-specific stability (`foot_drift <= 2px` for `grounded`/`boot_locked`, floor contact for `preserve_flight`/`physics_jump`).
 
 **Final visual approval:** Inspect `<name>_godot_strip.png`, `preview.gif`, `onion_skin.png`, and `compare.png` (if present). In Godot 4.x, drop `<name>_godot_strip.png` into `Sprite3D` / `AnimatedSprite3D` with `Hframes = N`, `Vframes = 1`, and Texture Filter = `Nearest`.
