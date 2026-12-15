@@ -19,10 +19,14 @@ STATIC_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 def ensure_model(model_arg: Path | None) -> Path:
     if model_arg and model_arg.exists():
         return model_arg
-    for candidate in [Path("models/pose_landmarker_heavy.task"), Path.home() / ".cache/spritesheet-rotoscope/pose_landmarker_heavy.task"]:
+    for candidate in [
+        Path("models/pose_landmarker_heavy.task"),
+        Path.home() / ".cache/sprite-machine/pose_landmarker_heavy.task",
+        Path.home() / ".cache/spritesheet-rotoscope/pose_landmarker_heavy.task",
+    ]:
         if candidate.exists():
             return candidate
-    target = model_arg or (Path.home() / ".cache/spritesheet-rotoscope/pose_landmarker_heavy.task")
+    target = model_arg or (Path.home() / ".cache/sprite-machine/pose_landmarker_heavy.task")
     target.parent.mkdir(parents=True, exist_ok=True)
     print(f"Downloading MediaPipe heavy pose model to {target} ...")
     urllib.request.urlretrieve(MODEL_URL, target)

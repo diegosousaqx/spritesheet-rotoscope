@@ -1,29 +1,55 @@
 ---
-name: spritesheet-rotoscope
+name: character-side
 description: >-
-  Creates consistent, anatomically accurate 2D/2.5D pixel or low-res spritesheets
-  from reference videos, GIFs, or multi-pose sheets using a gated rotoscoping
-  pipeline (MediaPipe body-part guides, cel-shaded AI paint-over on chroma green,
-  deterministic downscale, shared palette lock, and executable QA checks). Use
-  whenever the user wants to animate a game character cycle (walk, run, jump,
-  idle, crouch, aim, attack) for Godot or another 2D/2.5D engine without
-  hand-drawing anatomy.
+  Creates consistent, anatomically accurate 2D/2.5D side-profile character
+  spritesheets in either clean HD cel-shaded rotoscoping or pixel art from
+  reference videos, GIFs, or multi-pose sheets using a gated pipeline
+  (MediaPipe body-part guides, canonical white-bg character ref, cel-shaded AI
+  paint-over on chroma green, deterministic finalization, and executable QA
+  checks). Part of the SpriteMachine plugin; use whenever the user wants to
+  animate a side-view humanoid game character cycle (walk, run, jump, idle,
+  crouch, aim, attack) for Godot or another 2D/2.5D engine.
 ---
 
-# Spritesheet Rotoscope Pipeline
+# SpriteMachine — Side-Profile Character (`character-side`)
 
-Build consistent, flicker-free game spritesheets by splitting work cleanly between deterministic Python geometry and AI cel-shading:
+Build consistent, flicker-free side-profile character spritesheets in **HD cel-shading** or **pixel art** by splitting work cleanly between deterministic Python geometry and AI cel-shading:
 
 ```text
 Reference (GIF / MP4 / static sheet) + Character Input (image or description)
+  -> Setup: Read or create project `spritemachine.json` (style: hd vs pixel)
   -> Gate 0: Inspect input & pick keyframes
   -> Gate 1 & 2: Align + MediaPipe heavy color-coded body-part grid (4x2 / 3x2 / 2x2)
   -> Gate 3A: Canonical character reference (isolated single side-profile pose on solid #FFFFFF white — saved & reused across all cycles)
   -> Gate 3B: AI cel-shaded paint-over on flat #00FF00 chroma green
-  -> Gate 4: Chroma-key + anti-bleed downscale + shared palette lock + horizontal strip + QA
+  -> Gate 4: Chroma-key + anti-bleed downscale (`--style hd|pixel`) + horizontal strip + QA
 ```
 
 **Core rule:** Never advance past a gate if its script exits non-zero or its visual preview fails inspection.
+
+## Project Style Setup (`spritemachine.json`)
+
+Before running Gate 0, check for `spritemachine.json` at the **project root**:
+
+- **If it exists:** load `style` (`"hd"` or `"pixel"`), `cell_size`, `target_h`, `floor_y`, and `engine`, and reuse them across all cycles/characters (allow explicit per-character overrides if the user asks).
+- **If it does NOT exist:** ask the user **once** which visual style they want for the project, then save `spritemachine.json` at the project root:
+
+| Style (`--style`) | Visual Output | Default Gate 4 Dimensions | Alpha & Colors | Godot Texture Filter |
+|---|---|---|---|---|
+| **`hd`** | Clean cel-shaded rotoscoping (anime / Hollow Knight / 2.5D) | `256×256` (`target_h=228`, `floor_y=248`, up to `320` without upscale) | Smooth anti-aliased alpha, full cel colors (no destructive quantization) | `Linear` |
+| **`pixel`** | Rotoscoping + pixel art | `128×128` (`target_h=114`, `floor_y=124`) | Binary alpha `{0, 255}`, locked `MAXCOVERAGE` palette (`--max-colors 14` + `--palette-ref`) | `Nearest` |
+
+Example `spritemachine.json`:
+
+```json
+{
+  "style": "hd",
+  "cell_size": 256,
+  "target_h": 228,
+  "floor_y": 248,
+  "engine": "godot"
+}
+```
 
 ## Running Scripts
 
@@ -33,7 +59,7 @@ Scripts declare PEP 723 dependencies and run portably via `uv run` (or directly 
 - [build_guide.py](./scripts/build_guide.py)
 - [finalize_sheet.py](./scripts/finalize_sheet.py)
 
-On first run, `build_guide.py` caches `pose_landmarker_heavy.task` in `~/.cache/spritesheet-rotoscope/` (or uses `./models/pose_landmarker_heavy.task` / `--model`).
+On first run, `build_guide.py` caches `pose_landmarker_heavy.task` in `~/.cache/sprite-machine/` (or reuses `~/.cache/spritesheet-rotoscope/`, `./models/pose_landmarker_heavy.task`, or `--model`).
 
 ---
 
@@ -130,32 +156,32 @@ Read the **Gate 3B Paint-Over Grid Template** in [prompt-templates.md](./referen
 
 ## Gate 4 — Finalization, Cross-Cycle Lock & Acceptance QA
 
-Run:
+Run (pass `--style hd` or `--style pixel` from `spritemachine.json`; cell/target/floor defaults follow `--style` unless explicitly overridden):
 
 ```bash
 uv run <skill-dir>/scripts/finalize_sheet.py \
   --input <work-dir>/generated_grid.jpg \
   --out-dir <work-dir>/out \
   --name <cycle-name> \
+  --style pixel \
   --cols 4 --rows 2 \
-  --cell-w 128 --cell-h 128 \
-  --target-h 114 \
   --anchor grounded \
   --max-colors 14 \
   --fps 8
 ```
 
 **Cross-animation consistency (for 2nd+ cycle of the same character):**
-- Reuse the exact same `<character-dir>/character_ref.png` from Gate 3A in Gate 3B (identity lock).
-- Pass `--palette-ref <first-cycle>_godot_strip.png` to lock onto the exact shared palette (color lock).
+- Reuse the exact same `<character-dir>/character_ref.png` from Gate 3A in Gate 3B (identity lock, both `hd` and `pixel`).
+- In `pixel` mode, pass `--palette-ref <first-cycle>_godot_strip.png` to lock onto the exact shared palette (color lock).
 - Pass `--compare <walk_strip.png> ...` to generate `compare.png` and verify head/body scale matches across animations (for leaning/crouched poses like `run`, calibrate `--target-h` against the upright `walk` strip until head sizes match in `compare.png`).
 
 **Automatic checks (must exit 0):**
 - Exact horizontal strip dimensions (`cell_w * N` × `cell_h`).
-- Zero edge clipping.
-- Binary alpha only (`{0, 255}`, zero blurry halo or chroma spill).
-- Palette count within limit (and matched to `--palette-ref` when provided).
-- Inter-frame color consistency (`color_drift <= 0.25` for `boot_locked`, `<= 0.35` for dynamic anchors — catches limbs flipping shade mid-cycle).
+- Zero edge clipping and `no_upscale` (`scale <= 1.0`, prevents blurry HD upscaling).
+- Style-specific edge & color quality:
+  - `pixel`: binary alpha only (`{0, 255}`) and palette count within limit (matched to `--palette-ref` when provided).
+  - `hd`: clean anti-aliased alpha with zero green chroma bleed (`no_chroma_edge_bleed`).
+- Inter-frame color consistency (`color_drift <= 0.25` for `boot_locked`, `<= 0.35` for dynamic anchors — measured internally in `hd` without altering exported cel colors).
 - Anchor-specific stability (`foot_drift <= 2px` for `grounded`/`boot_locked`, floor contact for `preserve_flight`/`physics_jump`).
 
-**Final visual approval:** Inspect `<name>_godot_strip.png`, `preview.gif`, `onion_skin.png`, and `compare.png` (if present). In Godot 4.x, drop `<name>_godot_strip.png` into `Sprite3D` / `AnimatedSprite3D` with `Hframes = N`, `Vframes = 1`, and Texture Filter = `Nearest`.
+**Final visual approval:** Inspect `<name>_godot_strip.png`, `preview.gif`, `onion_skin.png`, and `compare.png` (if present). In Godot 4.x, drop `<name>_godot_strip.png` into `Sprite3D` / `AnimatedSprite3D` with `Hframes = N`, `Vframes = 1`, and Texture Filter = `Nearest` (`pixel`) or `Linear` (`hd`).
