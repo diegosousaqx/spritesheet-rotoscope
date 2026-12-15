@@ -106,20 +106,27 @@ def main() -> None:
     p.add_argument("--input", required=True, type=Path, help="Generated cel-shaded grid image on solid chroma bg")
     p.add_argument("--out-dir", required=True, type=Path)
     p.add_argument("--name", default="anim", help="Output animation prefix, e.g. walk, run, jump, idle")
+    p.add_argument("--style", choices=["pixel", "hd"], default="pixel", help="Output style: pixel (128px, binary alpha, palette lock) or hd (256px, smooth alpha, full cel colors)")
     p.add_argument("--cols", type=int, default=4)
     p.add_argument("--rows", type=int, default=2)
-    p.add_argument("--cell-w", type=int, default=128)
-    p.add_argument("--cell-h", type=int, default=128)
-    p.add_argument("--target-h", type=int, default=114)
-    p.add_argument("--floor-y", type=int, default=124)
+    p.add_argument("--cell-w", type=int, default=None)
+    p.add_argument("--cell-h", type=int, default=None)
+    p.add_argument("--target-h", type=int, default=None)
+    p.add_argument("--floor-y", type=int, default=None)
     p.add_argument("--anchor", choices=["grounded", "preserve_flight", "physics_jump", "boot_locked"], default="grounded")
     p.add_argument("--grounded-slots", help="1-based slots touching floor in physics_jump mode, e.g. 1,7,8")
     p.add_argument("--upright-slot", type=int, help="1-based slot used as upright height reference")
-    p.add_argument("--palette-ref", type=Path, help="Existing Godot strip PNG whose palette should be locked onto")
+    p.add_argument("--palette-ref", type=Path, help="Existing Godot strip PNG whose palette should be locked onto (pixel mode)")
     p.add_argument("--max-colors", type=int, default=14)
     p.add_argument("--fps", type=float, default=8.0)
     p.add_argument("--compare", nargs="*", type=Path, help="Optional existing strips to include in side-by-side comparison")
     args = p.parse_args()
+
+    defaults = (128, 128, 114, 124) if args.style == "pixel" else (256, 256, 228, 248)
+    args.cell_w = args.cell_w or defaults[0]
+    args.cell_h = args.cell_h or defaults[1]
+    args.target_h = args.target_h or defaults[2]
+    args.floor_y = args.floor_y or defaults[3]
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     n_frames = args.cols * args.rows
@@ -129,6 +136,8 @@ def main() -> None:
     sh, sw = sheet.shape[:2]
     cw, ch = sw // args.cols, sh // args.rows
     trim = max(4, min(cw, ch) // 32)
+    bg_sample = sample_bg_color(sheet[trim : ch - trim, trim : cw - trim])
+    is_green_bg = bool(bg_sample[1] > bg_sample[0] + 30 and bg_sample[1] > bg_sample[2] + 30)
 
     raw_cells = []
     for r in range(args.rows):
@@ -163,11 +172,15 @@ def main() -> None:
         nh = max(1, int(round(crop.shape[0] * scale)))
         rgb_s = cv2.resize(crop[:, :, :3], (nw, nh), interpolation=cv2.INTER_AREA)
         a_s = cv2.resize(crop[:, :, 3], (nw, nh), interpolation=cv2.INTER_AREA)
-        a_bin = np.where(a_s >= 128, 255, 0).astype(np.uint8)
+        if args.style == "pixel":
+            a_out = np.where(a_s >= 128, 255, 0).astype(np.uint8)
+        else:
+            a_out = np.where(a_s < 8, 0, np.where(a_s > 247, 255, a_s)).astype(np.uint8)
 
-        ys, xs = np.where(a_bin == 255)
+        ys, xs = np.where(a_out >= 128)
         if args.anchor == "boot_locked":
-            bys, bxs = np.where((a_bin == 255) & (np.arange(nh)[:, None] >= nh - 8))
+            boot_band = max(8, nh // 14)
+            bys, bxs = np.where((a_out >= 128) & (np.arange(nh)[:, None] >= nh - boot_band))
             anchor_x = float(bxs.mean()) if len(bxs) else float(xs.mean())
             paste_x = int(round(args.cell_w * 0.5 - anchor_x))
             paste_y = args.floor_y - nh
@@ -191,11 +204,13 @@ def main() -> None:
         w_copy = min(nw - sx0, args.cell_w - dx0)
         h_copy = min(nh - sy0, args.cell_h - dy0)
         canvas[dy0 : dy0 + h_copy, dx0 : dx0 + w_copy, :3] = rgb_s[sy0 : sy0 + h_copy, sx0 : sx0 + w_copy]
-        canvas[dy0 : dy0 + h_copy, dx0 : dx0 + w_copy, 3] = a_bin[sy0 : sy0 + h_copy, sx0 : sx0 + w_copy]
+        canvas[dy0 : dy0 + h_copy, dx0 : dx0 + w_copy, 3] = a_out[sy0 : sy0 + h_copy, sx0 : sx0 + w_copy]
+        canvas[canvas[:, :, 3] == 0] = 0
         final_frames.append(canvas)
 
-        fys, fxs = np.where(canvas[:, :, 3] == 255)
-        clipped = bool(fys.min() == 0 or fxs.min() == 0 or fxs.max() == args.cell_w - 1 or fys.max() == args.cell_h - 1)
+        fys, fxs = np.where(canvas[:, :, 3] >= 128)
+        ey, ex = np.where(canvas[:, :, 3] > 0)
+        clipped = bool(ey.min() == 0 or ex.min() == 0 or ex.max() == args.cell_w - 1 or ey.max() == args.cell_h - 1)
         metrics.append({
             "frame": slot,
             "w": int(fxs.max() - fxs.min() + 1),
@@ -205,9 +220,14 @@ def main() -> None:
             "clipped": clipped,
         })
 
-    palette = load_palette(args.palette_ref) if args.palette_ref else build_palette(final_frames, args.max_colors)
-    final_frames = apply_palette(final_frames, palette)
-    drifts = frame_color_drifts(final_frames, palette)
+    if args.style == "pixel":
+        palette = load_palette(args.palette_ref) if args.palette_ref else build_palette(final_frames, args.max_colors)
+        final_frames = apply_palette(final_frames, palette)
+        drifts = frame_color_drifts(final_frames, palette)
+    else:
+        # Quantize only internally to measure inter-frame color consistency without degrading HD cel-shading
+        palette = build_palette(final_frames, max(args.max_colors, 16))
+        drifts = frame_color_drifts(final_frames, palette)
     for m, d in zip(metrics, drifts):
         m["color_drift"] = round(d, 3)
 
@@ -215,14 +235,17 @@ def main() -> None:
     strip_path = args.out_dir / f"{args.name}_godot_strip.png"
     Image.fromarray(strip, "RGBA").save(strip_path)
 
-    # 4x animated preview GIF
+    zoom = max(1, 512 // max(args.cell_w, args.cell_h))
+    resample = Image.Resampling.NEAREST if args.style == "pixel" else Image.Resampling.LANCZOS
+
+    # Animated preview GIF
     gif_frames = []
     for f in final_frames:
         bg = Image.new("RGB", (args.cell_w, args.cell_h), (48, 52, 54))
         ImageDraw.Draw(bg).rectangle([0, args.floor_y + 1, args.cell_w, args.cell_h], fill=(32, 35, 37))
         fg = Image.fromarray(f, "RGBA")
         bg.paste(fg, (0, 0), fg)
-        gif_frames.append(bg.resize((args.cell_w * 4, args.cell_h * 4), Image.Resampling.NEAREST))
+        gif_frames.append(bg.resize((args.cell_w * zoom, args.cell_h * zoom), resample))
     gif_frames[0].save(
         args.out_dir / "preview.gif",
         save_all=True,
@@ -231,13 +254,13 @@ def main() -> None:
         loop=0,
     )
 
-    # 4x onion-skin
+    # Onion-skin
     onion = np.full((args.cell_h, args.cell_w, 3), 235, dtype=np.float32)
     for f in final_frames:
         a = (f[:, :, 3:4] / 255.0) * 0.25
         onion = onion * (1 - a) + f[:, :, :3] * a
-    onion_big = Image.fromarray(onion.clip(0, 255).astype(np.uint8), "RGB").resize((args.cell_w * 4, args.cell_h * 4), Image.Resampling.NEAREST)
-    ImageDraw.Draw(onion_big).line([(0, args.floor_y * 4), (args.cell_w * 4, args.floor_y * 4)], fill=(220, 40, 40), width=2)
+    onion_big = Image.fromarray(onion.clip(0, 255).astype(np.uint8), "RGB").resize((args.cell_w * zoom, args.cell_h * zoom), resample)
+    ImageDraw.Draw(onion_big).line([(0, args.floor_y * zoom), (args.cell_w * zoom, args.floor_y * zoom)], fill=(220, 40, 40), width=2)
     onion_big.save(args.out_dir / "onion_skin.png")
 
     # Optional cross-animation comparison sheet
@@ -248,7 +271,8 @@ def main() -> None:
         ImageDraw.Draw(comp).rectangle([0, args.floor_y + 1, args.cell_w * len(panels), args.cell_h], fill=(32, 35, 37))
         for k, tile in enumerate(panels):
             comp.paste(tile, (k * args.cell_w, 0), tile)
-        comp.resize((args.cell_w * len(panels) * 3, args.cell_h * 3), Image.Resampling.NEAREST).save(args.out_dir / "compare.png")
+        comp_zoom = max(1, 384 // max(args.cell_w, args.cell_h))
+        comp.resize((args.cell_w * len(panels) * comp_zoom, args.cell_h * comp_zoom), resample).save(args.out_dir / "compare.png")
 
     # Executable Gate 4 checks
     all_alpha = np.unique(strip[:, :, 3])
@@ -262,10 +286,16 @@ def main() -> None:
     checks = {
         "exact_strip_dimensions": strip.shape[:2] == (args.cell_h, args.cell_w * n_frames),
         "no_edge_clipping": not any(m["clipped"] for m in metrics),
-        "binary_alpha_only": set(all_alpha.tolist()).issubset({0, 255}),
-        "palette_within_limit": len(fg_colors) <= len(palette),
+        "no_upscale": scale <= 1.0,
         "color_consistency": max_drift <= drift_limit,
     }
+    if args.style == "pixel":
+        checks["binary_alpha_only"] = set(all_alpha.tolist()).issubset({0, 255})
+        checks["palette_within_limit"] = len(fg_colors) <= len(palette)
+    elif is_green_bg:
+        edge = strip[(strip[:, :, 3] > 0) & (strip[:, :, 3] < 255)][:, :3].astype(np.int16)
+        max_spill = int((edge[:, 1] - np.maximum(edge[:, 0], edge[:, 2])).max()) if len(edge) else 0
+        checks["no_chroma_edge_bleed"] = max_spill <= 15
     if args.anchor in {"grounded", "boot_locked"}:
         foot_drift = max(m["foot_y"] for m in metrics) - min(m["foot_y"] for m in metrics)
         checks["foot_drift_le_2px"] = foot_drift <= 2
@@ -277,8 +307,9 @@ def main() -> None:
         g_ys = [metrics[s - 1]["foot_y"] for s in grounded_slots]
         checks["grounded_poses_aligned"] = (max(g_ys) - min(g_ys)) <= 2
 
+    color_str = f"{len(fg_colors)}/{len(palette)}" if args.style == "pixel" else f"{len(fg_colors)} (hd)"
     print("Gate 4 Frame Metrics:", metrics)
-    print(f"Summary: strip={strip.shape[1]}x{strip.shape[0]} (hframes={n_frames}), colors={len(fg_colors)}/{len(palette)}, height_var={h_var:.1%}, color_drift_max={max_drift:.3f}/{drift_limit:.2f}")
+    print(f"Summary: style={args.style}, strip={strip.shape[1]}x{strip.shape[0]} (hframes={n_frames}), scale={scale:.2f}, colors={color_str}, height_var={h_var:.1%}, color_drift_max={max_drift:.3f}/{drift_limit:.2f}")
     print("Gate 4 Checks:", checks)
     if not all(checks.values()):
         print("GATE 4 FAILED:", [k for k, v in checks.items() if not v])
