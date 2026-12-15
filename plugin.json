@@ -1,0 +1,12 @@
+{
+  "name": "sprite-machine",
+  "displayName": "SpriteMachine",
+  "description": "Modular 2D/2.5D spritesheet production plugin for indie devs — gated rotoscoping and cel-shading pipelines in HD or pixel art for Godot and 2D engines.",
+  "version": "2.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Create a side-profile walk cycle from my reference video using /sprite-machine:character-side",
+    "Animate an idle breathing loop in HD cel-shading for my character",
+    "Generate a matching run cycle reusing my character_ref.png and shared style"
+  ]
+}
